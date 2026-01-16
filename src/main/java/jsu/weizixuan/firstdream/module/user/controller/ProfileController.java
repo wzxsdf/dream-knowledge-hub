@@ -1,0 +1,43 @@
+package jsu.weizixuan.firstdream.module.user.controller;
+
+
+import jakarta.validation.Valid;
+import jsu.weizixuan.firstdream.module.auth.service.JwtService;
+import jsu.weizixuan.firstdream.module.storage.service.OssStorageService;
+import jsu.weizixuan.firstdream.module.user.pojo.request.ProfilePatchRequest;
+import jsu.weizixuan.firstdream.module.user.pojo.vo.ProfileResponse;
+import jsu.weizixuan.firstdream.module.user.service.ProfileService;
+import lombok.RequiredArgsConstructor;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.validation.annotation.Validated;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
+
+@RestController
+@RequestMapping("/api/v1/profile")
+@Validated
+@RequiredArgsConstructor
+public class ProfileController {
+
+    private final ProfileService profileService;
+    private final JwtService jwtService;
+    private final OssStorageService ossStorageService;
+
+    @PatchMapping
+    public ProfileResponse patch(@AuthenticationPrincipal Jwt jwt,
+                                 @Valid @RequestBody ProfilePatchRequest request) {
+        long userId = jwtService.extractUserId(jwt);
+
+        return profileService.updateProfile(userId, request);
+    }
+
+    @PostMapping("/avatar")
+    public ProfileResponse uploadAvatar(@AuthenticationPrincipal Jwt jwt,
+                                        @RequestPart("file") MultipartFile file) {
+        long userId = jwtService.extractUserId(jwt);
+        String url = ossStorageService.uploadAvatar(userId, file);
+
+        return profileService.updateAvatar(userId, url);
+    }
+}
