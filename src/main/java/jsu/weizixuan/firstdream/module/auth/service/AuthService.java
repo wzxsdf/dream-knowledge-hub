@@ -70,6 +70,7 @@ public class AuthService {
      * @throws BusinessException 当标识格式错误或存在性不符合场景要求时抛出。
      */
     public SendCodeResponse sendCode(SendCodeRequest request) {
+        // 验证标识格式
         validateIdentifier(request.identifierType(), request.identifier());
         String normalized = normalizeIdentifier(request.identifierType(), request.identifier());
         boolean exists = identifierExists(request.identifierType(), normalized);
