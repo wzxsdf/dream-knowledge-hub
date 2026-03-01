@@ -8,6 +8,7 @@ import jakarta.annotation.Resource;
 import jsu.weizixuan.firstdream.exception.BusinessException;
 import jsu.weizixuan.firstdream.exception.ErrorCode;
 import jsu.weizixuan.firstdream.module.cache.hotkey.HotKeyDetector;
+import jsu.weizixuan.firstdream.module.counter.service.CounterService;
 import jsu.weizixuan.firstdream.module.knowpost.mapper.KnowPostMapper;
 import jsu.weizixuan.firstdream.module.knowpost.pojo.entity.KnowPost;
 import jsu.weizixuan.firstdream.module.knowpost.pojo.entity.KnowPostDetailRow;

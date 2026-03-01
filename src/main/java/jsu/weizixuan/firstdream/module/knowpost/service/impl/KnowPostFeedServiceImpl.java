@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 
 import jsu.weizixuan.firstdream.module.cache.hotkey.HotKeyDetector;
+import jsu.weizixuan.firstdream.module.counter.service.CounterService;
 import jsu.weizixuan.firstdream.module.knowpost.mapper.KnowPostMapper;
 import jsu.weizixuan.firstdream.module.knowpost.pojo.entity.KnowPostDetailRow;
 import jsu.weizixuan.firstdream.module.knowpost.pojo.entity.KnowPostFeedRow;
