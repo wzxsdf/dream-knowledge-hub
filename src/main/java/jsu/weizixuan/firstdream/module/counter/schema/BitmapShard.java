@@ -8,10 +8,24 @@ public final class BitmapShard {
     // 每个分片的位数（32K 位 => 4KB/分片）
     public static final int CHUNK_SIZE = 32_768;
 
+    /**
+     * 根据用户ID计算位图分片编号。
+     * 将用户ID映射到具体的分片，避免单个位图键过大。
+     *
+     * @param userId 用户ID
+     * @return 分片编号（从0开始）
+     */
     public static long chunkOf(long userId) {
         return userId / CHUNK_SIZE;
     }
 
+    /**
+     * 根据用户ID计算在分片内的位偏移量。
+     * 用于定位用户在具体分片位图中的bit位置。
+     *
+     * @param userId 用户ID
+     * @return 分片内的位偏移量（0-32767）
+     */
     public static long bitOf(long userId) {
         return userId % CHUNK_SIZE;
     }

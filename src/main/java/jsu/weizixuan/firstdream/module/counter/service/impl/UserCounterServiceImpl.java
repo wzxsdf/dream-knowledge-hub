@@ -5,6 +5,7 @@ import jsu.weizixuan.firstdream.module.counter.schema.UserCounterKeys;
 import jsu.weizixuan.firstdream.module.counter.service.CounterService;
 import jsu.weizixuan.firstdream.module.counter.service.UserCounterService;
 import jsu.weizixuan.firstdream.module.knowpost.mapper.KnowPostMapper;
+import jsu.weizixuan.firstdream.module.relation.mapper.RelationMapper;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -44,43 +45,148 @@ public class UserCounterServiceImpl implements UserCounterService {
         this.incrScript.setScriptText(INCR_FIELD_LUA);
     }
 
-    /** 增量更新关注数 */
+    /**
+     * 增量更新用户关注数。
+     *
+     * <p>调用时机：</p>
+     * <ul>
+     *   <li>用户关注其他用户时（delta=+1）</li>
+     *   <li>用户取消关注时（delta=-1）</li>
+     * </ul>
+     *
+     * <p>实现方式：</p>
+     * <ul>
+     *   <li>使用Lua脚本原子性更新SDS</li>
+     *   <li>存储位置：SDS第1个字段（索引1）</li>
+     *   <li>支持负数增量，下限为0</li>
+     * </ul>
+     *
+     * @param userId 用户ID
+     * @param delta 增量值（+1/-1）
+     */
     @Override
     public void incrementFollowings(long userId, int delta) {
         String key = UserCounterKeys.sdsKey(userId);
+        // 参数：key, schemaLen(5), fieldSize(4), idx(1), delta
         redis.execute(incrScript, List.of(key), "5", "4", "1", String.valueOf(delta));
     }
 
-    /** 增量更新粉丝数 */
+    /**
+     * 增量更新用户粉丝数。
+     *
+     * <p>调用时机：</p>
+     * <ul>
+     *   <li>其他用户关注该用户时（delta=+1）</li>
+     *   <li>其他用户取消关注时（delta=-1）</li>
+     * </ul>
+     *
+     * @param userId 用户ID
+     * @param delta 增量值（+1/-1）
+     */
     @Override
     public void incrementFollowers(long userId, int delta) {
         String key = UserCounterKeys.sdsKey(userId);
+        // 存储位置：SDS第2个字段（索引2）
         redis.execute(incrScript, List.of(key), "5", "4", "2", String.valueOf(delta));
     }
 
-    /** 增量更新发文数 */
+    /**
+     * 增量更新用户发文数。
+     *
+     * <p>调用时机：</p>
+     * <ul>
+     *   <li>用户发布新内容时（delta=+1）</li>
+     *   <li>用户删除内容时（delta=-1）</li>
+     * </ul>
+     *
+     * @param userId 用户ID
+     * @param delta 增量值（+1/-1）
+     */
     @Override
     public void incrementPosts(long userId, int delta) {
         String key = UserCounterKeys.sdsKey(userId);
+        // 存储位置：SDS第3个字段（索引3）
         redis.execute(incrScript, List.of(key), "5", "4", "3", String.valueOf(delta));
     }
 
-    /** 增量更新获赞数（作者维度） */
+    /**
+     * 增量更新用户获赞数（作者维度）。
+     *
+     * <p>调用时机：</p>
+     * <ul>
+     *   <li>用户发布的内容被点赞时（delta=+1）</li>
+     *   <li>用户发布的内容被取消点赞时（delta=-1）</li>
+     * </ul>
+     *
+     * <p>统计维度：</p>
+     * <ul>
+     *   <li>聚合作者所有内容的获赞总数</li>
+     *   <li>不包括用户自己的点赞行为</li>
+     * </ul>
+     *
+     * @param userId 用户ID
+     * @param delta 增量值（+1/-1）
+     */
     @Override
     public void incrementLikesReceived(long userId, int delta) {
         String key = UserCounterKeys.sdsKey(userId);
+        // 存储位置：SDS第4个字段（索引4）
         redis.execute(incrScript, List.of(key), "5", "4", "4", String.valueOf(delta));
     }
 
-    /** 增量更新获收藏数（作者维度） */
+    /**
+     * 增量更新用户获收藏数（作者维度）。
+     *
+     * <p>调用时机：</p>
+     * <ul>
+     *   <li>用户发布的内容被收藏时（delta=+1）</li>
+     *   <li>用户发布的内容被取消收藏时（delta=-1）</li>
+     * </ul>
+     *
+     * @param userId 用户ID
+     * @param delta 增量值（+1/-1）
+     */
     @Override
     public void incrementFavsReceived(long userId, int delta) {
         String key = UserCounterKeys.sdsKey(userId);
+        // 存储位置：SDS第5个字段（索引5）
         redis.execute(incrScript, List.of(key), "5", "4", "5", String.valueOf(delta));
     }
 
     /**
-     * 基于事实重建全部用户维度计数
+     * 基于事实重建用户维度的所有计数。
+     *
+     * <p>使用场景：</p>
+     * <ul>
+     *   <li>用户计数数据异常时的修复</li>
+     *   <li>数据迁移后的重建</li>
+     *   <li>定期数据校验和纠偏</li>
+     * </ul>
+     *
+     * <p>重建策略：</p>
+     * <ol>
+     *   <li>从数据库查询真实的关注数和粉丝数</li>
+     *   <li>获取用户发布的所有内容ID列表</li>
+     *   <li>聚合作者全部内容的获赞和获收藏总数</li>
+     *   <li>计算发文数（内容ID列表长度）</li>
+     *   <li>一次性写入SDS，覆盖旧数据</li>
+     * </ol>
+     *
+     * <p>数据来源：</p>
+     * <ul>
+     *   <li>关注数/粉丝数：从Relation模块查询（基于数据库）</li>
+     *   <li>发文数：从KnowPost模块查询（基于数据库）</li>
+     *   <li>获赞数/获收藏数：从Counter模块的SDS查询</li>
+     * </ul>
+     *
+     * <p>注意事项：</p>
+     * <ul>
+     *   <li>耗时操作：对于发文数多的用户需要较长处理时间</li>
+     *   <li>建议异步执行：避免阻塞主流程</li>
+     *   <li>幂等性：可重复执行</li>
+     * </ul>
+     *
+     * @param userId 用户ID
      */
     @Override
     public void rebuildAllCounters(long userId) {

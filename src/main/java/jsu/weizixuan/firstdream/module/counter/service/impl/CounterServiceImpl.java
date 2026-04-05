@@ -59,12 +59,22 @@ public class CounterServiceImpl implements CounterService {
     }
 
     /**
-     * 点赞：位图原子置位，仅当状态从未点赞→已点赞时返回 true。
-     * 同步路径完成事实层更新后产出增量事件，异步聚合到计数快照。
-     * @param entityType 实体类型
-     * @param entityId 实体 ID
-     * @param userId 用户 ID
-     * @return 是否发生状态变化（幂等）
+     * 点赞操作：位图原子置位，仅在未点赞状态时生效。
+     *
+     * <p>执行流程：</p>
+     * <ol>
+     *   <li>计算位图分片位置（chunk + bit）</li>
+     *   <li>执行Lua脚本原子切换位图状态</li>
+     *   <li>如果状态变化，发布计数增量事件（delta=+1）</li>
+     *   <li>发布本地Spring事件供缓存失效等快速路径使用</li>
+     * </ol>
+     *
+     * <p>幂等性保证：重复调用不会产生错误结果，返回false表示状态未变化</p>
+     *
+     * @param entityType 实体类型（如knowpost、article）
+     * @param entityId 实体ID
+     * @param userId 操作用户ID
+     * @return true表示点赞成功（状态从未点赞变为已点赞），false表示已点赞（幂等）
      */
     @Override
     public boolean like(String entityType, String entityId, long userId) {
@@ -72,8 +82,21 @@ public class CounterServiceImpl implements CounterService {
     }
 
     /**
-     * 取消点赞：位图原子清零，仅当状态从已点赞→未点赞时返回 true。
-     * 产出增量事件（delta=-1），异步聚合到计数快照。
+     * 取消点赞操作：位图原子清零，仅在已点赞状态时生效。
+     *
+     * <p>执行流程：</p>
+     * <ol>
+     *   <li>执行Lua脚本原子切换位图状态</li>
+     *   <li>如果状态变化，发布计数增量事件（delta=-1）</li>
+     *   <li>异步聚合消费者会将增量应用到SDS计数</li>
+     * </ol>
+     *
+     * <p>幂等性保证：重复调用不会产生错误结果，返回false表示未点赞状态</p>
+     *
+     * @param entityType 实体类型
+     * @param entityId 实体ID
+     * @param userId 操作用户ID
+     * @return true表示取消成功（状态从已点赞变为未点赞），false表示未点赞（幂等）
      */
     @Override
     public boolean unlike(String entityType, String entityId, long userId) {
@@ -81,7 +104,14 @@ public class CounterServiceImpl implements CounterService {
     }
 
     /**
-     * 收藏：位图原子置位，并产出增量事件（delta=+1）。
+     * 收藏操作：位图原子置位，仅在未收藏状态时生效。
+     *
+     * <p>与点赞操作类似的实现逻辑，使用不同的指标索引和位图键前缀</p>
+     *
+     * @param entityType 实体类型
+     * @param entityId 实体ID
+     * @param userId 操作用户ID
+     * @return true表示收藏成功，false表示已收藏（幂等）
      */
     @Override
     public boolean fav(String entityType, String entityId, long userId) {
@@ -89,7 +119,12 @@ public class CounterServiceImpl implements CounterService {
     }
 
     /**
-     * 取消收藏：位图原子清零，并产出增量事件（delta=-1）。
+     * 取消收藏操作：位图原子清零，仅在已收藏状态时生效。
+     *
+     * @param entityType 实体类型
+     * @param entityId 实体ID
+     * @param userId 操作用户ID
+     * @return true表示取消成功，false表示未收藏（幂等）
      */
     @Override
     public boolean unfav(String entityType, String entityId, long userId) {
@@ -97,37 +132,97 @@ public class CounterServiceImpl implements CounterService {
     }
 
     /**
-     * 位图状态切换：仅在状态变化时返回成功，并产出增量事件。
-     * @param etype 实体类型
-     * @param eid 实体 ID
-     * @param uid 用户 ID
+     * 位图状态切换核心方法：原子性地修改用户行为状态，并发布增量事件。
+     *
+     * <p>设计思想：</p>
+     * <ul>
+     *   <li>同步路径：位图状态切换（<5ms），保证事实记录的实时性和准确性</li>
+     *   <li>异步路径：事件发布 → 聚合刷写 → SDS更新（<1s），最终一致性</li>
+     * </ul>
+     *
+     * <p>执行流程：</p>
+     * <ol>
+     *   <li>根据用户ID计算分片位置（避免单键膨胀）</li>
+     *   <li>执行Lua脚本原子切换位图状态</li>
+     *   <li>仅在状态变化时（返回1）执行后续操作</li>
+     *   <li>发布RabbitMQ事件供聚合消费者处理</li>
+     *   <li>发布Spring本地事件供缓存失效等快速路径使用</li>
+     * </ol>
+     *
+     * <p>分片策略：</p>
+     * <ul>
+     *   <li>chunk = userId / 32768：确定分片编号</li>
+     *   <li>bit = userId % 32768：确定分片内偏移</li>
+     *   <li>每分片32K位 = 4KB，平衡空间效率和操作复杂度</li>
+     * </ul>
+     *
+     * @param etype 实体类型（如knowpost）
+     * @param eid 实体ID
+     * @param uid 用户ID
      * @param metric 指标名称（like/fav）
-     * @param idx 指标索引（用于 SDS 固定结构定位）
-     * @param add 是否置位（true=添加，false=移除）
+     * @param idx 指标在SDS中的索引位置
+     * @param add true表示置位（点赞/收藏），false表示清零（取消）
+     * @return true表示状态发生变化，false表示状态未变（幂等）
      */
     private boolean toggle(String etype, String eid, long uid, String metric, int idx, boolean add) {
-        // 固定分片定位：按用户ID映射到 chunk 与分片内 bit 偏移，避免单键膨胀与热点
-        long chunk = BitmapShard.chunkOf(uid);
-        // 分片内位偏移
-        long bit = BitmapShard.bitOf(uid);
+        // 步骤1：计算位图分片位置
+        // 按用户ID映射到具体分片，避免单键因用户ID偏移过大而膨胀
+        long chunk = BitmapShard.chunkOf(uid);    // 分片编号
+        long bit = BitmapShard.bitOf(uid);        // 分片内位偏移（0-32767）
+
+        // 步骤2：构建位图键和Lua脚本参数
         String bmKey = CounterKeys.bitmapKey(metric, etype, eid, chunk);
         List<String> keys = List.of(bmKey);
         List<String> args = List.of(String.valueOf(bit), add ? "add" : "remove");
+
+        // 步骤3：执行Lua脚本原子切换位图状态
+        // 返回值：1=状态变化，0=状态未变（幂等），-1=参数错误
         Long changed = redis.execute(toggleScript, keys, args.toArray());
         boolean ok = changed == 1L;
+
+        // 步骤4：仅在状态变化时发布事件
         if (ok) {
+            // 计算增量：添加为+1，移除为-1
             int delta = add ? 1 : -1;
-            // 产出计数事件（异步聚合），分区按实体维度保证同实体事件顺序
+
+            // 发布RabbitMQ事件，由聚合消费者异步处理
+            // 分区策略：按实体维度保证同一实体的事件顺序性
             eventProducer.publish(CounterEvent.of(etype, eid, metric, idx, uid, delta));
-            // 本地事件：触发缓存失效/旁路更新等快速路径
+
+            // 发布Spring本地事件，触发缓存失效等快速路径
             eventPublisher.publishEvent(CounterEvent.of(etype, eid, metric, idx, uid, delta));
         }
         return ok;
     }
 
     /**
-     * 获取实体计数汇总（SDS）。
-     * 若缺失或结构异常则触发基于位图的事实重建，并清理对应聚合字段。
+     * 获取实体计数汇总（SDS固定结构）。
+     *
+     * <p>读取策略：</p>
+     * <ol>
+     *   <li>优先从SDS读取（最快路径）</li>
+     *   <li>SDS缺失或损坏时触发重建机制</li>
+     *   <li>重建时从位图统计真实计数（保证正确性）</li>
+     * </ol>
+     *
+     * <p>重建保护机制（防止热点实体重建风暴）：</p>
+     * <ul>
+     *   <li>限流器：10秒内最多3次重建请求</li>
+     *   <li>指数退避：连续失败时退避时间指数增长（500ms → 30s）</li>
+     *   <li>分布式锁：同时只有一个实例执行重建</li>
+     * </ul>
+     *
+     * <p>降级策略：</p>
+     * <ul>
+     *   <li>限流触发：返回零值计数</li>
+     *   <li>退避期间：返回零值计数</li>
+     *   <li>获取锁失败：返回零值计数</li>
+     * </ul>
+     *
+     * @param entityType 实体类型
+     * @param entityId 实体ID
+     * @param metrics 需要查询的指标列表
+     * @return 指标到计数值的映射（正常时返回真实值，降级时返回零值）
      */
     @Override
     public Map<String, Long> getCounts(String entityType, String entityId, List<String> metrics) {
@@ -243,13 +338,33 @@ public class CounterServiceImpl implements CounterService {
 
 
     /**
-     * 批量获取实体计数（管道批量 GET 降低 RTT）。
-     * 缺失或结构异常（长度不符）时按零返回，保证接口稳定。
+     * 批量获取实体计数（高性能优化版本）。
      *
-     * @param entityType 实体类型
-     * @param entityIds  实体ID列表
-     * @param metrics    指标名列表
-     * @return 每个实体的指标计数映射
+     * <p>性能优化策略：</p>
+     * <ul>
+     *   <li>使用Redis Pipeline技术：一次往返获取多个实体数据</li>
+     *   <li>网络往返优化：从N次RTT降低到1次RTT</li>
+     *   <li>批量操作：适合Feed流等需要大量计数展示的场景</li>
+     * </ul>
+     *
+     * <p>容错策略：</p>
+     * <ul>
+     *   <li>SDS数据正常：解析并返回真实计数</li>
+     *   <li>SDS数据缺失/异常：返回零值计数（不触发重建）</li>
+     *   <li>接口稳定性优先：避免批量查询时因个别实体问题导致整体失败</li>
+     * </ul>
+     *
+     * <p>性能对比：</p>
+     * <ul>
+     *   <li>循环单次查询：N个实体 = N次RTT</li>
+     *   <li>批量查询：N个实体 = 1次RTT</li>
+     *   <li>假设RTT=5ms，100个实体：500ms → 5ms</li>
+     * </ul>
+     *
+     * @param entityType 实体类型（如knowpost）
+     * @param entityIds 实体ID列表（批量查询）
+     * @param metrics 指标名列表（如["like", "fav"]）
+     * @return 每个实体的指标计数映射，格式：{entityId: {metric: count}}
      */
     @Override
     public Map<String, Map<String, Long>> getCountsBatch(String entityType, List<String> entityIds, List<String> metrics) {
@@ -316,8 +431,26 @@ public class CounterServiceImpl implements CounterService {
 
 
     /**
-     * 是否点赞判定：基于分片位图在分片内做位测试。
-     * 毫秒级读取，不依赖计数快照。
+     * 判断用户是否已点赞指定实体。
+     *
+     * <p>技术实现：</p>
+     * <ul>
+     *   <li>基于位图分片快速查询（O(1)复杂度）</li>
+     *   <li>直接读取位图事实层，不依赖SDS计数</li>
+     *   <li>性能：毫秒级响应，适合高频调用</li>
+     * </ul>
+     *
+     * <p>使用场景：</p>
+     * <ul>
+     *   <li>前端UI状态展示（点赞按钮高亮）</li>
+     *   <li>业务逻辑判断（检查重复点赞）</li>
+     *   <li>权限控制（仅作者可操作等）</li>
+     * </ul>
+     *
+     * @param entityType 实体类型
+     * @param entityId 实体ID
+     * @param userId 用户ID
+     * @return true表示已点赞，false表示未点赞
      */
     @Override
     public boolean isLiked(String entityType, String entityId, long userId) {
@@ -327,7 +460,14 @@ public class CounterServiceImpl implements CounterService {
     }
 
     /**
-     * 是否收藏判定：同点赞，基于分片位图位测试。
+     * 判断用户是否已收藏指定实体。
+     *
+     * <p>实现原理同isLiked，使用收藏位图分片查询</p>
+     *
+     * @param entityType 实体类型
+     * @param entityId 实体ID
+     * @param userId 用户ID
+     * @return true表示已收藏，false表示未收藏
      */
     @Override
     public boolean isFaved(String entityType, String entityId, long userId) {
@@ -337,10 +477,18 @@ public class CounterServiceImpl implements CounterService {
     }
 
     /**
-     * 读取位图某偏移位（GETBIT）。
+     * 读取位图中指定偏移位的值（GETBIT命令的封装）。
+     *
+     * <p>技术细节：</p>
+     * <ul>
+     *   <li>使用Redis GETBIT命令读取单bit值</li>
+     *   <li>返回值：0或1，分别表示false和true</li>
+     *   <li>类型安全：处理null值，统一返回Boolean</li>
+     * </ul>
+     *
      * @param key 位图分片键
-     * @param offset 分片内位偏移
-     * @return 位是否为 1
+     * @param offset 分片内位偏移（0-32767）
+     * @return true表示位为1，false表示位为0或键不存在
      */
     private boolean getBit(String key, long offset) {
         Boolean bit = redis.execute((RedisCallback<Boolean>) connection ->
@@ -349,7 +497,17 @@ public class CounterServiceImpl implements CounterService {
     }
 
     /**
-     * 读取 SDS 原始字节（固定结构，长度=字段数×4）。
+     * 读取SDS原始字节数据。
+     *
+     * <p>SDS（Structured Data Storage）采用固定长度的二进制结构：</p>
+     * <ul>
+     *   <li>长度 = schema_len × field_size = 5 × 4 = 20字节</li>
+     *   <li>格式：大端序32位整数数组</li>
+     *   <li>优势：紧凑高效，一次GET获取所有指标</li>
+     * </ul>
+     *
+     * @param key SDS的Redis键
+     * @return SDS原始字节数据，不存在时返回null
      */
     private byte[] getRaw(String key) {
         return redis.execute((RedisCallback<byte[]>) connection ->
@@ -357,7 +515,17 @@ public class CounterServiceImpl implements CounterService {
     }
 
     /**
-     * 写入 SDS 原始字节（覆盖式写）。
+     * 写入SDS原始字节数据（覆盖式写入）。
+     *
+     * <p>使用场景：</p>
+     * <ul>
+     *   <li>重建计数：从位图统计后写回SDS</li>
+     *   <li>初始化：创建新实体的计数结构</li>
+     *   <li>修复：纠正损坏的SDS数据</li>
+     * </ul>
+     *
+     * @param key SDS的Redis键
+     * @param val SDS字节数据（必须为20字节）
      */
     private void setRaw(String key, byte[] val) {
         redis.execute((RedisCallback<Void>) connection -> {
@@ -367,7 +535,26 @@ public class CounterServiceImpl implements CounterService {
     }
 
     /**
-     * 是否处于指数退避期：期间跳过重建并返回降级结果。
+     * 检查实体是否处于指数退避期。
+     *
+     * <p>退避机制目的：</p>
+     * <ul>
+     *   <li>防止热点实体频繁重建导致性能问题</li>
+     *   <li>避免重建失败后的无限重试</li>
+     *   <li>保护系统稳定性</li>
+     * </ul>
+     *
+     * <p>退避策略：</p>
+     * <ul>
+     *   <li>初始：500ms</li>
+     *   <li>指数增长：500ms → 1s → 2s → 4s → ... → 30s（封顶）</li>
+     *   <li>退避期间：返回零值计数，不触发重建</li>
+     *   <li>成功后：重置退避状态</li>
+     * </ul>
+     *
+     * @param entityType 实体类型
+     * @param entityId 实体ID
+     * @return true表示处于退避期，false表示可以尝试重建
      */
     private boolean inBackoff(String entityType, String entityId) {
         // 构建退避截止时间的Redis键
@@ -382,7 +569,29 @@ public class CounterServiceImpl implements CounterService {
     }
 
     /**
-     * 增加退避级别并设置下次允许尝试的时间（指数递增，封顶）。
+     * 增加退避级别并设置下次允许尝试的时间（指数递增）。
+     *
+     * <p>执行流程：</p>
+     * <ol>
+     *   <li>读取当前退避指数（默认0）</li>
+     *   <li>指数+1，最大不超过10</li>
+     *   <li>计算退避延迟：base × 2^exp，最大30秒</li>
+     *   <li>设置退避截止时间戳到Redis</li>
+     * </ol>
+     *
+     * <p>退避时间表：</p>
+     * <ul>
+     *   <li>第1次：500ms</li>
+     *   <li>第2次：1s</li>
+     *   <li>第3次：2s</li>
+     *   <li>第4次：4s</li>
+     *   <li>第5次：8s</li>
+     *   <li>第6次：16s</li>
+     *   <li>第7+次：30s（封顶）</li>
+     * </ul>
+     *
+     * @param entityType 实体类型
+     * @param entityId 实体ID
      */
     private void escalateBackoff(String entityType, String entityId) {
         // 退避指数键，记录当前退避级别
@@ -411,7 +620,23 @@ public class CounterServiceImpl implements CounterService {
     }
 
     /**
-     * 重置退避状态（成功重建后）。
+     * 重置退避状态（重建成功后调用）。
+     *
+     * <p>清理操作：</p>
+     * <ul>
+     *   <li>删除退避指数记录</li>
+     *   <li>删除退避截止时间记录</li>
+     *   <li>下次重建将从初始状态开始（无退避）</li>
+     * </ul>
+     *
+     * <p>调用时机：</p>
+     * <ul>
+     *   <li>SDS重建成功后</li>
+     *   <li>计数恢复正常后</li>
+     * </ul>
+     *
+     * @param entityType 实体类型
+     * @param entityId 实体ID
      */
     private void resetBackoff(String entityType, String entityId) {
         // 退避指数键
@@ -433,7 +658,31 @@ public class CounterServiceImpl implements CounterService {
     }
 
     /**
-     * 限流判断：单位窗口可重建次数，防止抖动与风暴。
+     * 限流判断：控制单位时间窗口内的重建次数，防止重建风暴。
+     *
+     * <p>限流策略：</p>
+     * <ul>
+     *   <li>使用Redisson的RRateLimiter实现</li>
+     *   <li>默认配置：10秒内最多3次重建</li>
+     *   <li>超出限制：返回false，触发退避</li>
+     * </ul>
+     *
+     * <p>保护目的：</p>
+     * <ul>
+     *   <li>防止热点实体（如热门贴文）频繁重建</li>
+     *   <li>避免重建风暴影响系统性能</li>
+     *   <li>优先保证正常查询性能</li>
+     * </ul>
+     *
+     * <p>配置参数：</p>
+     * <ul>
+     *   <li>counter.rebuild.rate.permits：窗口许可数（默认3）</li>
+     *   <li>counter.rebuild.rate.window-seconds：窗口时长（默认10秒）</li>
+     * </ul>
+     *
+     * @param entityType 实体类型
+     * @param entityId 实体ID
+     * @return true表示允许重建，false表示超出限流阈值
      */
     private boolean allowedByRateLimiter(String entityType, String entityId) {
         // 构建限流器的Redis键
@@ -475,8 +724,40 @@ public class CounterServiceImpl implements CounterService {
     }
 
     /**
-     * 基于位图分片进行管道化 BITCOUNT 汇总，用于按事实重建计数。
-     * 说明：当前使用 KEYS 枚举分片（生产建议维护索引集合），结果按分片 BITCOUNT 求和。
+     * 基于位图分片进行管道化BITCOUNT汇总，用于按事实重建计数。
+     *
+     * <p>使用场景：</p>
+     * <ul>
+     *   <li>SDS数据缺失时的按需重建</li>
+     *   <li>数据校验和修复</li>
+     *   <li>从位图事实层恢复真实计数</li>
+     * </ul>
+     *
+     * <p>性能优化：</p>
+     * <ul>
+     *   <li>使用Redis Pipeline批量BITCOUNT</li>
+     *   <li>一次往返统计所有分片</li>
+     *   <li>相比循环单次查询，性能提升N倍</li>
+     * </ul>
+     *
+     * <p>实现细节：</p>
+     * <ol>
+     *   <li>使用KEYS命令匹配所有位图分片键</li>
+     *   <li>构建Pipeline批量执行BITCOUNT</li>
+     *   <li>累加所有分片的位统计结果</li>
+     * </ol>
+     *
+     * <p>生产环境优化建议：</p>
+     * <ul>
+     *   <li>使用索引集合替代KEYS命令（避免阻塞）</li>
+     *   <li>维护分片索引列表（如Set存储）</li>
+     *   <li>定时清理无效分片</li>
+     * </ul>
+     *
+     * @param metric 指标名称（如like、fav）
+     * @param etype 实体类型
+     * @param eid 实体ID
+     * @return 所有分片的位统计总和（真实计数）
      */
     private long bitCountShardsPipelined(String metric, String etype, String eid) {
         String pattern = String.format("bm:%s:%s:%s:*", metric, etype, eid);

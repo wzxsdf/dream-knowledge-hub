@@ -2,6 +2,17 @@ package jsu.weizixuan.firstdream.utils;
 
 import java.util.regex.Pattern;
 
+/**
+ * 标识符校验工具类。
+ * <p>
+ * 提供常用的用户标识符格式校验功能，包括：
+ * <ul>
+ *   <li>手机号校验（中国大陆 11 位，以 1 开头）</li>
+ *   <li>邮箱地址校验（支持标准 RFC 5322 格式）</li>
+ * </ul>
+ * <p>
+ * 所有校验方法均线程安全，可直接在多线程环境使用。
+ */
 public final class IdentifierValidator {
 
     private static final Pattern PHONE_PATTERN = Pattern.compile("^1\\d{10}$");

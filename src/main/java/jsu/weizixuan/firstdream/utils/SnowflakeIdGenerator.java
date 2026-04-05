@@ -46,17 +46,16 @@ public class SnowflakeIdGenerator {
     public synchronized long nextId() {
         long timestamp = currentTime();
 
-//        if (timestamp < lastTimestamp) {
-//            throw new IllegalStateException("Clock moved backwards. Refusing to generate id");
-//        }
-        // 等待时钟追回的方案
+        // ===== 时钟回拨处理 =====
+        // 场景：服务器时钟可能因 NTP 校准等原因发生回退，导致生成的 ID 重复或乱序
+        // 策略：小幅度回拨等待追回，大幅度回拨直接拒绝
         if (timestamp < lastTimestamp) {
             long offset = lastTimestamp - timestamp;
 
             // 1. 小幅度回拨（比如 NTP 校时导致的 1~5ms 间抖动）：等待一会儿再试
             if (offset <= 5) {
                 try {
-                    // 睡 offset 毫秒，给系统时钟一点时间“追上来”
+                    // 睡 offset 毫秒，给系统时钟一点时间追上来
                     Thread.sleep(offset);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();

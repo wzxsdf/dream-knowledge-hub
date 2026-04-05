@@ -1,12 +1,15 @@
 package jsu.weizixuan.firstdream.module.counter.event;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.rabbitmq.client.Channel;
+import jsu.weizixuan.firstdream.constant.RabbitMqConstant;
 import jsu.weizixuan.firstdream.module.counter.schema.CounterKeys;
 import jsu.weizixuan.firstdream.module.counter.schema.CounterSchema;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.amqp.core.Message;
+import org.springframework.amqp.rabbit.annotation.*;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
-import org.springframework.kafka.annotation.KafkaListener;
-import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -23,6 +26,7 @@ import java.util.Set;
  * - 刷写成功后删除聚合字段，避免重复加算。
  */
 @Service
+@Slf4j
 public class CounterAggregationConsumer {
 
     private final ObjectMapper objectMapper;
@@ -39,28 +43,102 @@ public class CounterAggregationConsumer {
     }
 
     /**
-     * 消费计数事件并写入聚合桶。
-     * @param message 事件 JSON
-     * @param ack 位点确认对象（手动提交）
+     * 消费计数事件并写入聚合桶（Hash结构）。
+     *
+     * <p>职责：</p>
+     * <ul>
+     *   <li>从RabbitMQ队列消费计数增量事件</li>
+     *   <li>将增量持久化到Redis Hash聚合桶</li>
+     *   <li>确认消息ACK（仅在持久化成功后）</li>
+     * </ul>
+     *
+     * <p>聚合桶结构：</p>
+     * <ul>
+     *   <li>Key: agg:{schema}:{etype}:{eid}</li>
+     *   <li>Field: idx（指标索引）</li>
+     *   <li>Value: delta（累计增量值）</li>
+     * </ul>
+     *
+     * <p>可靠性保证：</p>
+     * <ul>
+     *   <li>手动ACK机制：确保增量持久化成功后才确认</li>
+     *   <li>失败重试：异常时不提交ACK，消息重新入队</li>
+     *   <li>数据不丢：即使消费者宕机，未ACK消息会重新消费</li>
+     * </ul>
+     *
+     * <p>配置说明：</p>
+     * <ul>
+     *   <li>单线程消费：确保同一实体的事件顺序性</li>
+     *   <li>持久化队列：RabbitMQ重启后消息不丢失</li>
+     * </ul>
+     *
+     * @param message RabbitMQ消息（包含CounterEvent的JSON序列化数据）
+     * @param channel RabbitMQ通道（用于手动ACK）
+     * @throws Exception 反序列化失败等异常
      */
-    @KafkaListener(topics = CounterTopics.EVENTS, groupId = "counter-agg")
-    public void onMessage(String message, Acknowledgment ack) throws Exception {
-        CounterEvent evt = objectMapper.readValue(message, CounterEvent.class);
+    @RabbitListener(bindings = @QueueBinding(
+            value = @Queue(name = RabbitMqConstant.COUNTER_QUEUE, durable = "true"),
+            exchange = @Exchange(name = RabbitMqConstant.COUNTER_EXCHANGE),
+            key = {RabbitMqConstant.COUNTER_ROUTING_KEY}
+    ),containerFactory = "singleContainerFactory")
+    public void onMessage(Message message, Channel channel) throws Exception {
+        CounterEvent evt = objectMapper.readValue(new String(message.getBody()), CounterEvent.class);
+        if (evt == null) {
+            log.error("消息内容缺失：{}", message);
+            try {
+                channel.basicAck(message.getMessageProperties().getDeliveryTag(), false);
+            } catch (Exception e) {
+                // 消息内容缺失，不进行重试
+            }
+            return;
+        }
         String aggKey = CounterKeys.aggKey(evt.getEntityType(), evt.getEntityId());
         String field = String.valueOf(evt.getIdx());
         try {
             // 将增量持久化到 Redis Hash
             redis.opsForHash().increment(aggKey, field, evt.getDelta());
             // 成功后提交位点，绑定“已持久化”语义
-            ack.acknowledge();
+            channel.basicAck(message.getMessageProperties().getDeliveryTag(), false);
         } catch (Exception ex) {
             // 不提交位点以便重试
         }
     }
 
     /**
-     * 将聚合增量刷写到 SDS 固定结构计数。
-     * 固定延迟 1s，保证秒级最终一致性。
+     * 将聚合增量刷写到SDS固定结构计数（定时任务）。
+     *
+     * <p>执行频率：固定延迟1秒</p>
+     * <p>一致性保证：秒级最终一致性</p>
+     *
+     * <p>执行流程：</p>
+     * <ol>
+     *   <li>扫描所有聚合桶键（模式：agg:v1:*）</li>
+     *   <li>遍历每个聚合桶的Hash字段</li>
+     *   <li>执行Lua脚本原子性折叠增量到SDS</li>
+     *   <li>删除已刷写的聚合字段（避免重复加算）</li>
+     *   <li>删除空的聚合桶键（降低键空间噪音）</li>
+     * </ol>
+     *
+     * <p>技术细节：</p>
+     * <ul>
+     *   <li>Lua脚本保证原子性：读取-计算-写入一气呵成</li>
+     *   <li>大端序32位操作：支持负数增量，下限为0</li>
+     *   <li>幂等性：成功后删除字段，失败时保留字段供重试</li>
+     * </ul>
+     *
+     * <p>生产环境优化建议：</p>
+     * <ul>
+     *   <li>使用索引集合替代KEYS命令（避免阻塞）</li>
+     *   <li>分片执行：将聚合桶按时间或ID分片刷写</li>
+     *   <li>监控指标：聚合桶数量、刷写耗时、失败率</li>
+     * </ul>
+     *
+     * <p>异常处理：</p>
+     * <ul>
+     *   <li>单个字段失败：跳过，保留字段下一轮重试</li>
+     *   <li>整个桶失败：保留桶，下一轮继续处理</li>
+     *   <li>不影响其他桶的正常刷写</li>
+     * </ul>
      */
     @Scheduled(fixedDelay = 1000L)
     public void flush() {

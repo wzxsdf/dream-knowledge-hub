@@ -112,17 +112,7 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
             return new FeedPageResponse(enrichedLocal, local.page(), local.size(), local.hasMore());
         }
 
-        // 阶段3：Redis片段缓存组装
-        FeedPageResponse fromCache = assembleFromCache(idsKey, hasMoreKey, safePage, safeSize, currentUserIdNullable);
-        if (fromCache != null) {
-            feedPublicCache.put(key, fromCache);  // 更新本地缓存
-            hotKey.record(key);
-            maybeExtendTtlPublic(key);
-            log.info("feed.public source=3tier key={} page={} size={}", key, safePage, safeSize);
-            return fromCache;
-        }
-
-        // 阶段4：Redis页面缓存检查
+        // 阶段3：Redis页面缓存检查（L2缓存，完整页面数据，一次网络调用）
         String cached = redis.opsForValue().get(key);
         if (cached != null) {
             try {
@@ -135,7 +125,8 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
                     hotKey.record(key);
                     maybeExtendTtlPublic(key);
                     log.info("feed.public source=page key={} page={} size={}", key, safePage, safeSize);
-                    CompletableFuture.runAsync(() -> repairFragmentsFromPage(cachedResp, idsKey, hasMoreKey, safePage, safeSize));  // 异步修复片段缓存
+                    // 异步修复片段缓存，保证片段缓存的可用性
+                    CompletableFuture.runAsync(() -> repairFragmentsFromPage(cachedResp, idsKey, hasMoreKey, safePage, safeSize));
                     List<FeedItemResponse> enriched = enrich(cachedResp.items(), currentUserIdNullable);
                     return new FeedPageResponse(enriched, cachedResp.page(), cachedResp.size(), cachedResp.hasMore());
                 }
@@ -145,20 +136,58 @@ public class KnowPostFeedServiceImpl implements KnowPostFeedService {
             }
         }
 
+        // 阶段4：Redis片段缓存组装（L3缓存，需要多次网络调用，作为页面缓存未命中时的降级方案）
+        FeedPageResponse fromCache = assembleFromCache(idsKey, hasMoreKey, safePage, safeSize, currentUserIdNullable);
+        if (fromCache != null) {
+            feedPublicCache.put(key, fromCache);  // 更新本地缓存
+            hotKey.record(key);
+            maybeExtendTtlPublic(key);
+            log.info("feed.public source=fragment key={} page={} size={}", key, safePage, safeSize);
+            return fromCache;
+        }
+
         // 阶段5：单航班机制（防止缓存击穿）
         // 单航班机制：以 idsKey 作为"航班号"
         // 并发下同一页只允许一个请求回源数据库，其余在锁内优先重查缓存，避免击穿惊群
         Object lock = singleFlight.computeIfAbsent(idsKey, k -> new Object());
         synchronized (lock) {
-            // 重查三层缓存，避免重复回源
-            FeedPageResponse again = assembleFromCache(idsKey, hasMoreKey, safePage, safeSize, currentUserIdNullable);
-            if (again != null) {
-                feedPublicCache.put(key, again);
+            // 重查本地缓存，避免其他线程已填充
+            FeedPageResponse localAgain = feedPublicCache.getIfPresent(key);
+            if (localAgain != null) {
+                singleFlight.remove(idsKey);
+                List<FeedItemResponse> enriched = enrich(localAgain.items(), currentUserIdNullable);
+                return new FeedPageResponse(enriched, localAgain.page(), localAgain.size(), localAgain.hasMore());
+            }
+
+            // 重查Redis页面缓存
+            String pageAgain = redis.opsForValue().get(key);
+            if (pageAgain != null) {
+                try {
+                    FeedPageResponse pageResp = objectMapper.readValue(pageAgain, FeedPageResponse.class);
+                    boolean hasCounts = pageResp.items() != null && pageResp.items().stream()
+                            .allMatch(it -> it.likeCount() != null && it.favoriteCount() != null);
+                    if (hasCounts) {
+                        feedPublicCache.put(key, pageResp);
+                        hotKey.record(key);
+                        maybeExtendTtlPublic(key);
+                        singleFlight.remove(idsKey);
+                        log.info("feed.public source=page(after-flight) key={} page={} size={}", key, safePage, safeSize);
+                        CompletableFuture.runAsync(() -> repairFragmentsFromPage(pageResp, idsKey, hasMoreKey, safePage, safeSize));
+                        List<FeedItemResponse> enriched = enrich(pageResp.items(), currentUserIdNullable);
+                        return new FeedPageResponse(enriched, pageResp.page(), pageResp.size(), pageResp.hasMore());
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            // 重查Redis片段缓存
+            FeedPageResponse fragmentAgain = assembleFromCache(idsKey, hasMoreKey, safePage, safeSize, currentUserIdNullable);
+            if (fragmentAgain != null) {
+                feedPublicCache.put(key, fragmentAgain);
                 hotKey.record(key);
                 maybeExtendTtlPublic(key);
-                log.info("feed.public source=3tier(after-flight) key={} page={} size={}", key, safePage, safeSize);
-                singleFlight.remove(idsKey);  // 释放单航班锁
-                return again;
+                log.info("feed.public source=fragment(after-flight) key={} page={} size={}", key, safePage, safeSize);
+                singleFlight.remove(idsKey);
+                return fragmentAgain;
             }
 
             // 阶段6：数据库回源查询

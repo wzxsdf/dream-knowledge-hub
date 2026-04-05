@@ -20,7 +20,7 @@ import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
 
 /**
- * 认证 API 控制器。
+ * 认证 API 控制器
  * <p>
  * 暴露 REST 接口：发送验证码、注册、登录、刷新令牌、登出、重置密码、查询当前用户信息。
  * 集成：使用 Spring Security 的资源服务器能力，`/me` 通过 `@AuthenticationPrincipal Jwt` 提取用户。
@@ -157,6 +157,7 @@ public class UserController {
     private String extractClientIp(HttpServletRequest request) {
         String forwarded = request.getHeader("X-Forwarded-For");
         if (forwarded != null && !forwarded.isBlank()) {
+            // X-Forwarded-For可能包含多个IP，取第一个（客户端IP）
             return forwarded.split(",")[0].trim();
         }
         String realIp = request.getHeader("X-Real-IP");

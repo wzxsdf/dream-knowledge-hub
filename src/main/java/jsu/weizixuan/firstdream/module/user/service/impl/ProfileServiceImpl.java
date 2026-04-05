@@ -1,6 +1,5 @@
 package jsu.weizixuan.firstdream.module.user.service.impl;
 
-
 import jsu.weizixuan.firstdream.exception.BusinessException;
 import jsu.weizixuan.firstdream.exception.ErrorCode;
 import jsu.weizixuan.firstdream.module.user.mapper.UserMapper;
@@ -14,38 +13,32 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Optional;
 
+/**
+ * 个人资料服务实现类
+ */
 @Service
 @RequiredArgsConstructor
 public class ProfileServiceImpl implements ProfileService {
 
     private final UserMapper userMapper;
 
-    /**
-     * 获取用户信息
-     * @param userId 用户 ID
-     * @return 用户信息
-     */
     @Override
     @Transactional(readOnly = true)
     public Optional<User> getById(long userId) {
         return Optional.ofNullable(userMapper.findById(userId));
     }
 
-    /**
-     * 更新用户信息
-     * @param userId 用户 ID
-     * @param req 用户信息
-     * @return 用户信息
-     */
     @Override
     @Transactional
     public ProfileResponse updateProfile(long userId, ProfilePatchRequest req) {
         User current = userMapper.findById(userId);
 
+        // 验证用户是否存在
         if (current == null) {
             throw new BusinessException(ErrorCode.IDENTIFIER_NOT_FOUND, "用户不存在");
         }
 
+        // 验证至少提供一个更新字段
         boolean hasAnyField = req.nickname() != null || req.bio() != null || req.gender() != null
                 || req.birthday() != null || req.zgId() != null || req.school() != null
                 || req.tagJson() != null;
@@ -54,24 +47,32 @@ public class ProfileServiceImpl implements ProfileService {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "未提交任何更新字段");
         }
 
+        // 如果更新知光号，验证全局唯一性（排除当前用户）
         if (req.zgId() != null && !req.zgId().isBlank()) {
             boolean exists = userMapper.existsByZgIdExceptId(req.zgId(), current.getId());
-
             if (exists) {
                 throw new BusinessException(ErrorCode.ZGID_EXISTS);
             }
         }
 
-        User patch = getUser(req, current);
+        // 动态构建patch对象（只包含非空字段）
+        User patch = buildPatchUser(req, current);
+        // 执行更新（MyBatis动态SQL只更新非空字段）
         userMapper.updateProfile(patch);
+        // 重新查询并返回
         User updated = userMapper.findById(userId);
 
         return toResponse(updated);
     }
 
-    private static User getUser(ProfilePatchRequest req, User current) {
+    /**
+     * 根据请求对象动态构建用户patch对象
+     */
+    private static User buildPatchUser(ProfilePatchRequest req, User current) {
         User patch = new User();
         patch.setId(current.getId());
+
+        // 只设置非null字段，配合MyBatis动态SQL
         if (req.nickname() != null) {
             patch.setNickname(req.nickname().trim());
         }
@@ -79,6 +80,7 @@ public class ProfileServiceImpl implements ProfileService {
             patch.setBio(req.bio().trim());
         }
         if (req.gender() != null) {
+            // 性别转大写存储
             patch.setGender(req.gender().trim().toUpperCase());
         }
         if (req.birthday() != null) {
@@ -96,12 +98,6 @@ public class ProfileServiceImpl implements ProfileService {
         return patch;
     }
 
-    /**
-     * 更新用户头像
-     * @param userId 用户 ID
-     * @param avatarUrl 头像 URL
-     * @return 用户信息
-     */
     @Override
     @Transactional
     public ProfileResponse updateAvatar(long userId, String avatarUrl) {
@@ -110,15 +106,20 @@ public class ProfileServiceImpl implements ProfileService {
             throw new BusinessException(ErrorCode.IDENTIFIER_NOT_FOUND, "用户不存在");
         }
 
+        // 构建只包含avatar字段的patch对象
         User patch = new User();
         patch.setId(userId);
         patch.setAvatar(avatarUrl);
         userMapper.updateProfile(patch);
 
+        // 重新查询并返回
         User updated = userMapper.findById(userId);
         return toResponse(updated);
     }
 
+    /**
+     * 将用户实体转换为响应DTO
+     */
     private ProfileResponse toResponse(User user) {
         return new ProfileResponse(
                 user.getId(),

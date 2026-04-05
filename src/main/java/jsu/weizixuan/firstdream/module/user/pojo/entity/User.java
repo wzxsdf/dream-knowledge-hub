@@ -7,7 +7,6 @@ import com.baomidou.mybatisplus.annotation.TableName;
 import java.io.Serializable;
 import java.time.Instant;
 import java.time.LocalDate;
-import java.util.Date;
 
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -15,7 +14,8 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 /**
- * 
+ * 用户实体类
+ *
  * @TableName users
  */
 @TableName(value ="users")
@@ -31,17 +31,17 @@ public class User implements Serializable {
     private Long id;
 
     /**
-     * 电话
+     * 手机号（登录用，全局唯一）
      */
     private String phone;
 
     /**
-     * 邮件
+     * 邮箱（登录用，全局唯一）
      */
     private String email;
 
     /**
-     * 加密密码
+     * 密码哈希（BCrypt加密，可选）
      */
     private String passwordHash;
 
@@ -51,7 +51,7 @@ public class User implements Serializable {
     private String nickname;
 
     /**
-     * 头像
+     * 头像URL
      */
     private String avatar;
 
@@ -61,12 +61,12 @@ public class User implements Serializable {
     private String bio;
 
     /**
-     * 
+     * 知光号（全局唯一标识符，用于@提及）
      */
     private String zgId;
 
     /**
-     * 性别
+     * 性别（MALE/FEMALE/OTHER/UNKNOWN）
      */
     private String gender;
 
@@ -81,7 +81,7 @@ public class User implements Serializable {
     private String school;
 
     /**
-     * 标签json
+     * 用户标签（JSON数组格式）
      */
     private String tagsJson;
 

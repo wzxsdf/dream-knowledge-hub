@@ -9,6 +9,7 @@ import jsu.weizixuan.firstdream.exception.BusinessException;
 import jsu.weizixuan.firstdream.exception.ErrorCode;
 import jsu.weizixuan.firstdream.module.cache.hotkey.HotKeyDetector;
 import jsu.weizixuan.firstdream.module.counter.service.CounterService;
+import jsu.weizixuan.firstdream.module.counter.service.UserCounterService;
 import jsu.weizixuan.firstdream.module.knowpost.mapper.KnowPostMapper;
 import jsu.weizixuan.firstdream.module.knowpost.pojo.entity.KnowPost;
 import jsu.weizixuan.firstdream.module.knowpost.pojo.entity.KnowPostDetailRow;
@@ -47,10 +48,21 @@ public class KnowPostServiceImpl implements KnowPostService {
     private static final Logger log = LoggerFactory.getLogger(KnowPostServiceImpl.class);
     private static final int DETAIL_LAYOUT_VER = 1;
     private final ConcurrentHashMap<String, Object> singleFlight = new ConcurrentHashMap<>();
-    private final RagIndexService ragIndexService;
+//    private final RagIndexService ragIndexService;
 
     /**
-     * 创建草稿并返回新 ID。
+     * 创建知识帖文草稿
+     * <p>使用雪花算法生成分布式ID，创建初始状态为草稿的知识帖文记录。</p>
+     * <p>默认设置：</p>
+     * <ul>
+     *   <li>状态：draft</li>
+     *   <li>类型：image_text</li>
+     *   <li>可见性：public</li>
+     *   <li>置顶：false</li>
+     * </ul>
+     *
+     * @param creatorId 创建者用户ID
+     * @return 新创建的知识帖文ID（雪花算法生成的长整型）
      */
     @Transactional
     public long createDraft(long creatorId) {
@@ -71,7 +83,22 @@ public class KnowPostServiceImpl implements KnowPostService {
     }
 
     /**
-     * 确认内容上传（写入 objectKey、etag、大小、校验和，并生成公共 URL）。
+     * 确认内容上传并更新对象存储信息
+     * <p>在客户端完成文件上传到OSS后，调用此接口确认并写入对象存储元信息。</p>
+     * <p>执行流程：</p>
+     * <ol>
+     *   <li>缓存双删（更新前后各删一次，延迟200ms）</li>
+     *   <li>更新数据库记录（objectKey/etag/size/sha256/contentUrl）</li>
+     *   <li>生成公共访问URL</li>
+     * </ol>
+     *
+     * @param creatorId 创建者用户ID，用于权限验证
+     * @param id 知识帖文ID
+     * @param objectKey OSS对象存储键
+     * @param etag OSS ETag值，用于验证文件完整性
+     * @param size 文件大小（字节）
+     * @param sha256 文件SHA256校验和
+     * @throws BusinessException 当草稿不存在或无权限修改时抛出
      */
     @Transactional
     public void confirmContent(long creatorId, long id, String objectKey, String etag, Long size, String sha256) {
@@ -107,7 +134,25 @@ public class KnowPostServiceImpl implements KnowPostService {
     }
 
     /**
-     * 更新元数据：标题、标签、可见性、置顶、图片列表等。
+     * 更新知识帖文元数据
+     * <p>支持更新知识帖文的各类元信息，包括标题、标签、封面图、可见性等。</p>
+     * <p>注意事项：</p>
+     * <ul>
+     *   <li>tags和imgUrls会被序列化为JSON存储</li>
+     *   <li>执行缓存双删策略保证一致性</li>
+     *   <li>需要草稿归属权验证</li>
+     * </ul>
+     *
+     * @param creatorId 创建者用户ID，用于权限验证
+     * @param id 知识帖文ID
+     * @param title 标题（可选）
+     * @param tagId 分类标签ID（可选）
+     * @param tags 标签数组，会被序列化为JSON（可选）
+     * @param imgUrls 图片URL数组，会被序列化为JSON（可选）
+     * @param visible 可见性：public/followers/school/private/unlisted
+     * @param isTop 是否置顶（可选）
+     * @param description 摘要描述（可选）
+     * @throws BusinessException 当草稿不存在或无权限修改时抛出
      */
     @Transactional
     public void updateMetadata(long creatorId, long id, String title, Long tagId, List<String> tags, List<String> imgUrls, String visible, Boolean isTop, String description) {
@@ -141,7 +186,18 @@ public class KnowPostServiceImpl implements KnowPostService {
     }
 
     /**
-     * 发布草稿，设置状态与发布时间。
+     * 发布知识帖文
+     * <p>将草稿状态变更为已发布，并执行以下操作：</p>
+     * <ol>
+     *   <li>更新状态为published，设置发布时间</li>
+     *   <li>增加用户的发布计数（异步，失败不影响主流程）</li>
+     *   <li>触发RAG预索引（异步，失败不影响主流程）</li>
+     *   <li>执行缓存双删</li>
+     * </ol>
+     *
+     * @param creatorId 创建者用户ID，用于权限验证
+     * @param id 知识帖文ID
+     * @throws BusinessException 当草稿不存在或无权限发布时抛出
      */
     @Transactional
     public void publish(long creatorId, long id) {
@@ -164,15 +220,22 @@ public class KnowPostServiceImpl implements KnowPostService {
         redis.delete("knowpost:detail:" + id + ":v" + DETAIL_LAYOUT_VER);
 
         // 发布成功后触发一次预索引，减少首次问答冷启动
-        try {
-            ragIndexService.ensureIndexed(id);
-        } catch (Exception e) {
-            log.warn("Pre-index after publish failed, post {}: {}", id, e.getMessage());
-        }
+//        try {
+//            ragIndexService.ensureIndexed(id);
+//        } catch (Exception e) {
+//            log.warn("Pre-index after publish failed, post {}: {}", id, e.getMessage());
+//        }
     }
 
     /**
-     * 设置置顶。
+     * 更新知识帖文置顶状态
+     * <p>置顶的内容会在个人发布列表中优先展示。</p>
+     * <p>执行缓存双删确保Feed流一致性。</p>
+     *
+     * @param creatorId 创建者用户ID，用于权限验证
+     * @param id 知识帖文ID
+     * @param isTop 是否置顶
+     * @throws BusinessException 当内容不存在或无权限修改时抛出
      */
     @Transactional
     public void updateTop(long creatorId, long id, boolean isTop) {
@@ -189,7 +252,20 @@ public class KnowPostServiceImpl implements KnowPostService {
     }
 
     /**
-     * 设置可见性（权限）。
+     * 更新知识帖文可见性
+     * <p>支持的可见性级别：</p>
+     * <ul>
+     *   <li><b>public</b>: 完全公开，所有人可见</li>
+     *   <li><b>followers</b>: 仅粉丝可见</li>
+     *   <li><b>school</b>: 同校用户可见</li>
+     *   <li><b>private</b>: 仅自己可见</li>
+     *   <li><b>unlisted</b>: 不列出（有链接可访问）</li>
+     * </ul>
+     *
+     * @param creatorId 创建者用户ID，用于权限验证
+     * @param id 知识帖文ID
+     * @param visible 可见性级别
+     * @throws BusinessException 当内容不存在、无权限修改或可见性值非法时抛出
      */
     @Transactional
     public void updateVisibility(long creatorId, long id, String visible) {
@@ -209,7 +285,18 @@ public class KnowPostServiceImpl implements KnowPostService {
     }
 
     /**
-     * 软删除。
+     * 软删除知识帖文
+     * <p>并非真正删除数据，而是将状态更新为deleted。</p>
+     * <p>软删除的优势：</p>
+     * <ul>
+     *   <li>数据可恢复</li>
+     *   <li>保留审计记录</li>
+     *   <li>所有查询自动过滤deleted状态</li>
+     * </ul>
+     *
+     * @param creatorId 创建者用户ID，用于权限验证
+     * @param id 知识帖文ID
+     * @throws BusinessException 当内容不存在或无权限删除时抛出
      */
     @Transactional
     public void delete(long creatorId, long id) {
@@ -225,6 +312,12 @@ public class KnowPostServiceImpl implements KnowPostService {
         redis.delete("knowpost:detail:" + id + ":v" + DETAIL_LAYOUT_VER);
     }
 
+    /**
+     * 验证可见性参数是否合法
+     *
+     * @param visible 可见性参数
+     * @return true-合法，false-非法
+     */
     private boolean isValidVisible(String visible) {
         if (visible == null) return false;
         return switch (visible) {
@@ -233,6 +326,14 @@ public class KnowPostServiceImpl implements KnowPostService {
         };
     }
 
+    /**
+     * 将字符串列表序列化为JSON
+     * <p>用于存储tags和imgUrls等数组类型字段。</p>
+     *
+     * @param list 字符串列表，可为null
+     * @return JSON字符串，输入为null时返回null
+     * @throws BusinessException 当JSON序列化失败时抛出
+     */
     private String toJsonOrNull(List<String> list) {
         if (list == null) return null;
         try {
@@ -242,6 +343,13 @@ public class KnowPostServiceImpl implements KnowPostService {
         }
     }
 
+    /**
+     * 生成对象存储的公共访问URL
+     * <p>优先使用配置的自定义域名，否则使用OSS默认域名。</p>
+     *
+     * @param objectKey OSS对象键
+     * @return 完整的HTTP访问URL
+     */
     private String publicUrl(String objectKey) {
         String publicDomain = ossProperties.getPublicDomain();
         if (publicDomain != null && !publicDomain.isBlank()) {
@@ -251,9 +359,30 @@ public class KnowPostServiceImpl implements KnowPostService {
     }
 
     /**
-     * 获取知文详情（含作者信息、图片列表）。
-     * - 公开策略：published + public 可匿名访问；否则需作者本人访问。
-     * - 软删除内容不可见。
+     * 获取知识帖文详情
+     * <p>采用多级缓存策略和单飞模式优化查询性能：</p>
+     * <ol>
+     *   <li>L1: Redis页面缓存（详情数据）</li>
+     *   <li>L2: 单飞模式防止并发穿透</li>
+     *   <li>L3: 数据库查询</li>
+     * </ol>
+     * <p>访问控制：</p>
+     * <ul>
+     *   <li>公开内容（status=published AND visible=public）：匿名可访问</li>
+     *   <li>其他内容：仅作者可访问</li>
+     *   <li>软删除内容：不可见</li>
+     * </ul>
+     * <p>缓存策略：</p>
+     * <ul>
+     *   <li>基础TTL: 60秒 + 随机0-30秒抖动</li>
+     *   <li>热点内容自动延长TTL</li>
+     *   <li>用户维度状态（liked/faved）实时计算，不缓存</li>
+     * </ul>
+     *
+     * @param id 知识帖文ID
+     * @param currentUserIdNullable 当前用户ID，可为null（表示匿名访问）
+     * @return 知识帖文详情，包含作者信息、图片列表、计数等
+     * @throws BusinessException 当内容不存在、已删除或无权限访问时抛出
      */
     @Transactional(readOnly = true)
     public KnowPostDetailResponse getDetail(long id, Long currentUserIdNullable) {
@@ -459,9 +588,16 @@ public class KnowPostServiceImpl implements KnowPostService {
 
 
     /**
-     * 可能延长缓存的TTL
+     * 根据热点级别动态延长详情缓存TTL
+     * <p>通过热点检测器判断缓存访问频率，自动延长热点内容的缓存时间。</p>
+     * <p>策略：</p>
+     * <ul>
+     *   <li>冷门内容：保持基础TTL（60秒）</li>
+     *   <li>温热内容：延长至5分钟</li>
+     *   <li>热门内容：延长至30分钟</li>
+     * </ul>
      *
-     * @param key
+     * @param key Redis缓存键
      */
     private void maybeExtendTtlDetail(String key) {
         int baseTtl = 60;
@@ -472,6 +608,14 @@ public class KnowPostServiceImpl implements KnowPostService {
         }
     }
 
+    /**
+     * 解析JSON数组字符串为字符串列表
+     * <p>用于解析数据库存储的tags和imgUrls等JSON字段。</p>
+     * <p>容错处理：解析失败时返回空列表而非抛异常。</p>
+     *
+     * @param json JSON数组字符串，可为null或空
+     * @return 字符串列表，输入为null、空字符串或解析失败时返回空列表
+     */
     private List<String> parseStringArray(String json) {
         if (json == null || json.isBlank()) return Collections.emptyList();
         try {

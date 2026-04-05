@@ -6,7 +6,25 @@ import jsu.weizixuan.firstdream.module.knowpost.pojo.vo.KnowPostDetailResponse;
 import java.util.List;
 
 /**
- * 知文业务接口。
+ * 知识帖文业务接口
+ * <p>定义知识帖文的核心业务操作，包括：</p>
+ * <ul>
+ *   <li>草稿管理（创建、更新、删除）</li>
+ *   <li>内容管理（确认、发布）</li>
+ *   <li>元数据管理（标题、标签、权限）</li>
+ *   <li>查询（详情、权限验证）</li>
+ * </ul>
+ *
+ * <p><b>设计原则</b>：</p>
+ * <ul>
+ *   <li>使用雪花算法生成分布式ID</li>
+ *   <li>采用缓存双删策略保证一致性</li>
+ *   <li>支持软删除机制</li>
+ *   <li>多级缓存优化查询性能</li>
+ * </ul>
+ *
+ * @author FirstDream Team
+ * @since 1.0.0
  */
 public interface KnowPostService {
 

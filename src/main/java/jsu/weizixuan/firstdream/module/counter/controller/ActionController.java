@@ -33,7 +33,41 @@ public class ActionController {
     }
 
     /**
-     * 点赞操作。
+     * 点赞操作接口。
+     *
+     * <p>功能描述：</p>
+     * <ul>
+     *   <li>对指定实体进行点赞操作</li>
+     *   <li>支持所有实体类型（knowpost、article等）</li>
+     *   <li>幂等性保证：重复点赞不会产生错误</li>
+     * </ul>
+     *
+     * <p>请求示例：</p>
+     * <pre>
+     * POST /api/v1/action/like
+     * {
+     *   "entityType": "knowpost",
+     *   "entityId": "12345"
+     * }
+     * </pre>
+     *
+     * <p>响应示例：</p>
+     * <pre>
+     * {
+     *   "changed": true,   // true表示点赞成功，false表示已点赞
+     *   "liked": true      // 当前点赞状态
+     * }
+     * </pre>
+     *
+     * <p>响应字段说明：</p>
+     * <ul>
+     *   <li>changed: 是否改变状态（避免前端重复提示）</li>
+     *   <li>liked: 当前点赞状态（用于UI展示）</li>
+     * </ul>
+     *
+     * @param req 行为请求（包含entityType和entityId）
+     * @param jwt JWT认证令牌（从中提取用户ID）
+     * @return 包含changed和liked字段的响应
      */
     @PostMapping("/like")
     public ResponseEntity<Map<String, Object>> like(@Valid @RequestBody ActionRequest req,
@@ -47,7 +81,25 @@ public class ActionController {
     }
 
     /**
-     * 取消点赞操作。
+     * 取消点赞操作接口。
+     *
+     * <p>功能描述：</p>
+     * <ul>
+     *   <li>取消对指定实体的点赞</li>
+     *   <li>幂等性保证：重复取消不会产生错误</li>
+     * </ul>
+     *
+     * <p>响应示例：</p>
+     * <pre>
+     * {
+     *   "changed": true,   // true表示取消成功，false表示未点赞
+     *   "liked": false     // 当前点赞状态
+     * }
+     * </pre>
+     *
+     * @param req 行为请求（包含entityType和entityId）
+     * @param jwt JWT认证令牌
+     * @return 包含changed和liked字段的响应
      */
     @PostMapping("/unlike")
     public ResponseEntity<Map<String, Object>> unlike(@Valid @RequestBody ActionRequest req,
@@ -61,7 +113,25 @@ public class ActionController {
     }
 
     /**
-     * 收藏操作。
+     * 收藏操作接口。
+     *
+     * <p>功能描述：</p>
+     * <ul>
+     *   <li>对指定实体进行收藏操作</li>
+     *   <li>幂等性保证：重复收藏不会产生错误</li>
+     * </ul>
+     *
+     * <p>响应示例：</p>
+     * <pre>
+     * {
+     *   "changed": true,   // true表示收藏成功，false表示已收藏
+     *   "faved": true      // 当前收藏状态
+     * }
+     * </pre>
+     *
+     * @param req 行为请求（包含entityType和entityId）
+     * @param jwt JWT认证令牌
+     * @return 包含changed和faved字段的响应
      */
     @PostMapping("/fav")
     public ResponseEntity<Map<String, Object>> fav(@Valid @RequestBody ActionRequest req,
@@ -75,7 +145,25 @@ public class ActionController {
     }
 
     /**
-     * 取消收藏操作。
+     * 取消收藏操作接口。
+     *
+     * <p>功能描述：</p>
+     * <ul>
+     *   <li>取消对指定实体的收藏</li>
+     *   <li>幂等性保证：重复取消不会产生错误</li>
+     * </ul>
+     *
+     * <p>响应示例：</p>
+     * <pre>
+     * {
+     *   "changed": true,   // true表示取消成功，false表示未收藏
+     *   "faved": false     // 当前收藏状态
+     * }
+     * </pre>
+     *
+     * @param req 行为请求（包含entityType和entityId）
+     * @param jwt JWT认证令牌
+     * @return 包含changed和faved字段的响应
      */
     @PostMapping("/unfav")
     public ResponseEntity<Map<String, Object>> unfav(@Valid @RequestBody ActionRequest req,
