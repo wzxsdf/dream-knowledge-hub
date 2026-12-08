@@ -16,11 +16,13 @@ import jsu.weizixuan.firstdream.module.knowpost.pojo.entity.KnowPostDetailRow;
 import jsu.weizixuan.firstdream.module.knowpost.pojo.vo.KnowPostDetailResponse;
 import jsu.weizixuan.firstdream.module.knowpost.service.FeedCacheService;
 import jsu.weizixuan.firstdream.module.knowpost.service.KnowPostService;
+import jsu.weizixuan.firstdream.module.relation.mapper.OutboxMapper;
 import jsu.weizixuan.firstdream.module.storage.config.OssProperties;
 import jsu.weizixuan.firstdream.utils.SnowflakeIdGenerator;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -45,6 +47,8 @@ public class KnowPostServiceImpl implements KnowPostService {
     private final UserCounterService userCounterService;
     private final StringRedisTemplate redis;
     private final HotKeyDetector hotKey;
+    private final OutboxMapper outboxMapper;
+    private final RabbitTemplate rabbitTemplate;
     private static final Logger log = LoggerFactory.getLogger(KnowPostServiceImpl.class);
     private static final int DETAIL_LAYOUT_VER = 1;
     private final ConcurrentHashMap<String, Object> singleFlight = new ConcurrentHashMap<>();
@@ -179,6 +183,17 @@ public class KnowPostServiceImpl implements KnowPostService {
         if (updated == 0) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "草稿不存在或无权限");
         }
+
+        // ✅ 新增：如果已经发布，需要更新ES索引
+        try {
+            KnowPostDetailRow current = mapper.findDetailById(id);
+            if (current != null && "published".equals(current.getStatus())) {
+                sendSearchIndexMessage(id, "upsert");
+            }
+        } catch (Exception e) {
+            log.error("检查发布状态失败: {}", e.getMessage());
+        }
+
         // 更新后再次删除，避免并发下写回旧值
         feedCacheService.doubleDeleteAll(200);
         feedCacheService.doubleDeleteMy(creatorId, 200);
@@ -214,6 +229,9 @@ public class KnowPostServiceImpl implements KnowPostService {
         } catch (Exception ignored) {
         }
 
+        // ✅ 新增：发送MQ消息触发ES索引更新
+        sendSearchIndexMessage(id, "upsert");
+
         // 更新后再次删除，避免并发下写回旧值
         feedCacheService.doubleDeleteAll(200);
         feedCacheService.doubleDeleteMy(creatorId, 200);
@@ -246,6 +264,10 @@ public class KnowPostServiceImpl implements KnowPostService {
         if (updated == 0) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "草稿不存在或无权限");
         }
+
+        // ✅ 新增：如果已经发布，需要更新ES索引
+        sendSearchIndexMessageIfPublished(id);
+
         feedCacheService.doubleDeleteAll(200);
         feedCacheService.doubleDeleteMy(creatorId, 200);
         redis.delete("knowpost:detail:" + id + ":v" + DETAIL_LAYOUT_VER);
@@ -279,6 +301,10 @@ public class KnowPostServiceImpl implements KnowPostService {
         if (updated == 0) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "草稿不存在或无权限");
         }
+
+        // ✅ 新增：如果已经发布，需要更新ES索引
+        sendSearchIndexMessageIfPublished(id);
+
         feedCacheService.doubleDeleteAll(200);
         feedCacheService.doubleDeleteMy(creatorId, 200);
         redis.delete("knowpost:detail:" + id + ":v" + DETAIL_LAYOUT_VER);
@@ -307,6 +333,10 @@ public class KnowPostServiceImpl implements KnowPostService {
         if (updated == 0) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "草稿不存在或无权限");
         }
+
+        // ✅ 新增：发送MQ消息触发ES索引删除
+        sendSearchIndexMessage(id, "delete");
+
         feedCacheService.doubleDeleteAll(200);
         feedCacheService.doubleDeleteMy(creatorId, 200);
         redis.delete("knowpost:detail:" + id + ":v" + DETAIL_LAYOUT_VER);
@@ -623,6 +653,61 @@ public class KnowPostServiceImpl implements KnowPostService {
             });
         } catch (Exception e) {
             return Collections.emptyList();
+        }
+    }
+
+    /**
+     * 发送搜索索引更新消息到RabbitMQ
+     * <p>用于在知识帖文变更时触发Elasticsearch索引的增量更新。</p>
+     *
+     * @param id 知识帖文ID
+     * @param op 操作类型：upsert（更新/插入）或delete（软删除）
+     */
+    private void sendSearchIndexMessage(Long id, String op) {
+        try {
+            Long outId = idGen.nextId();
+            Map<String, Object> payload = Map.of(
+                "entity", "knowpost",
+                "op", op,
+                "id", id
+            );
+            String payloadJson = objectMapper.writeValueAsString(payload);
+
+            // 写outbox表（保持数据一致性）
+            try {
+                outboxMapper.insert(outId, "knowpost", id, op, payloadJson);
+            } catch (Exception e) {
+                log.warn("写入outbox表失败: {}", e.getMessage());
+            }
+
+            // 直接发送到RabbitMQ（当前项目方式，不使用Canal）
+            rabbitTemplate.convertAndSend(
+                "outbox.exchange",
+                "search.outbox.routingKey",
+                payloadJson
+            );
+
+            log.info("发送ES索引{}消息成功: id={}", op, id);
+        } catch (Exception e) {
+            log.error("发送ES索引{}消息失败: id={}, error={}", op, id, e.getMessage());
+            // 不抛出异常，避免影响主业务
+        }
+    }
+
+    /**
+     * 检查知识帖文是否已发布，如果是则发送ES索引更新消息
+     * <p>用于在元数据更新时智能判断是否需要更新搜索索引。</p>
+     *
+     * @param id 知识帖文ID
+     */
+    private void sendSearchIndexMessageIfPublished(Long id) {
+        try {
+            KnowPostDetailRow current = mapper.findDetailById(id);
+            if (current != null && "published".equals(current.getStatus())) {
+                sendSearchIndexMessage(id, "upsert");
+            }
+        } catch (Exception e) {
+            log.error("检查发布状态失败: id={}, error={}", id, e.getMessage());
         }
     }
 }

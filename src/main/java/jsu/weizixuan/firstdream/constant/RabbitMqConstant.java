@@ -28,4 +28,10 @@ public interface RabbitMqConstant {
     String OUTBOX_EXCHANGE = "outbox.exchange";
     String OUTBOX_ROUTING_KEY = "outbox.routingKey";
     String OUTBOX_QUEUE = "outbox.queue";
+
+    /**
+     * 创建搜索索引Outbox事件
+     */
+    String SEARCH_OUTBOX_ROUTING_KEY = "search.outbox.routingKey";
+    String SEARCH_OUTBOX_QUEUE = "search.outbox.queue";
 }

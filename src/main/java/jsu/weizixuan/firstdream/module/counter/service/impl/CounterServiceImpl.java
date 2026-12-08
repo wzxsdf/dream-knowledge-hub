@@ -693,7 +693,7 @@ public class CounterServiceImpl implements CounterService {
         // 初始化限流器配置：固定速率类型，指定许可数量和时间窗口
         // RateType.OVERALL 表示总体速率限制
         // ratePermits 在 rateWindowSeconds 秒内允许的重建次数
-        limiter.trySetRate(RateType.OVERALL, ratePermits, Duration.ofSeconds(rateWindowSeconds));
+        limiter.trySetRate(RateType.OVERALL, ratePermits, rateWindowSeconds, RateIntervalUnit.SECONDS);
         // 再次设置（确保配置生效）
 
         // 尝试获取一个许可，如果当前超过限制则返回false
@@ -782,21 +782,31 @@ public class CounterServiceImpl implements CounterService {
         return sum;
     }
 
-    // Redis 内嵌 Lua（Redis 5/6 的 Lua 5.1），位图原子切换（分片内偏移）
+    // Redis 内嵌 Lua 脚本：位图原子切换（支持分片内偏移）
+    // 功能：在位图中原子性地添加或删除某个偏移位的标记
+    // 用途：实现"是否点赞/收藏"的幂等性切换，避免并发冲突
     private static final String TOGGLE_LUA = """
-            local bmKey = KEYS[1]
-            local offset = tonumber(ARGV[1])
-            local op = ARGV[2] -- 'add' or 'remove'
+            -- 参数声明
+            local bmKey = KEYS[1]           -- 位图键（如：bm:like:knowpost:123）
+            local offset = tonumber(ARGV[1]) -- 位图偏移量（用户ID在分片内的偏移）
+            local op = ARGV[2]              -- 操作类型：'add'（添加）或 'remove'（移除）
+
+            -- 读取当前位的值（0 或 1）
             local prev = redis.call('GETBIT', bmKey, offset)
+
+            -- 添加操作：将指定位设置为 1
             if op == 'add' then
-              if prev == 1 then return 0 end
-              redis.call('SETBIT', bmKey, offset, 1)
-              return 1
+              if prev == 1 then return 0 end  -- 已经是 1，幂等返回 0（未变更）
+              redis.call('SETBIT', bmKey, offset, 1)  -- 设置为 1
+              return 1  -- 返回 1 表示成功添加（状态发生变更）
+            -- 移除操作：将指定位设置为 0
             elseif op == 'remove' then
-              if prev == 0 then return 0 end
-              redis.call('SETBIT', bmKey, offset, 0)
-              return 1
+              if prev == 0 then return 0 end  -- 已经是 0，幂等返回 0（未变更）
+              redis.call('SETBIT', bmKey, offset, 0)  -- 设置为 0
+              return 1  -- 返回 1 表示成功移除（状态发生变更）
             end
+
+            -- 异常情况：操作类型不合法
             return -1
             """;
 }
